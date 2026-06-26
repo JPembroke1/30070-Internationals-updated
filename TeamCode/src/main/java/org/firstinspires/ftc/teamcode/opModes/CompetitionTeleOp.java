@@ -2,7 +2,11 @@ package org.firstinspires.ftc.teamcode.opModes;
 
 import com.bylazar.configurables.annotations.Configurable;
 import com.pedropathing.follower.Follower;
+import com.pedropathing.geometry.BezierLine;
 import com.pedropathing.geometry.Pose;
+import com.pedropathing.paths.HeadingInterpolator;
+import com.pedropathing.paths.PathChain;
+import com.pedropathing.paths.PathConstraints;
 import com.qualcomm.hardware.limelightvision.LLResult;
 import com.qualcomm.hardware.limelightvision.LLStatus;
 import com.qualcomm.hardware.limelightvision.Limelight3A;
@@ -52,6 +56,59 @@ public class CompetitionTeleOp extends OpMode {
     public static double TELEOP_RESET_X = 24.0;
     public static double TELEOP_RESET_Y = 138.0;
     public static double TELEOP_RESET_HEADING_DEG = 145.0;
+
+    /*
+     * Alliance-specific shooting positions.
+     *
+     * Blue matches the auto shooting pose:
+     *   Blue: X 60, Y 86, H 180 deg
+     *
+     * Red is mirrored across a 144 inch field:
+     *   Red X = 144 - 60 = 84
+     *   Red heading = 0 deg
+     */
+    public static double BLUE_AUTO_SHOOT_X = 60.0;
+    public static double BLUE_AUTO_SHOOT_Y = 86.0;
+    public static double BLUE_AUTO_SHOOT_HEADING_DEG = 180.0;
+
+    public static double RED_AUTO_SHOOT_X = 84.0;
+    public static double RED_AUTO_SHOOT_Y = 86.0;
+    public static double RED_AUTO_SHOOT_HEADING_DEG = 0.0;
+
+    public static double AUTO_SHOOT_MOVE_POWER = 1.0;
+
+    /*
+     * Fast auto-move constraints.
+     *
+     * If overshooting:
+     * - reduce first value from 0.95 to 0.90
+     * - or reduce fifth value from 55 to 45
+     *
+     * If accurate but too slow:
+     * - increase first value toward 0.98
+     */
+    public static PathConstraints AUTO_SHOOT_MOVE_CONSTRAINTS = new PathConstraints(
+            0.95,
+            0.75,
+            0.75,
+            0.03,
+            55,
+            1,
+            10,
+            1
+    );
+
+    /*
+     * Heading behaviour for auto-drive-to-shoot.
+     *
+     * 0.85 means:
+     * - 85% of the path follows tangent heading to reduce strafing
+     * - final 15% settles into the shooting heading
+     *
+     * If it still strafes too much, increase this to 0.90.
+     * If it does not settle heading soon enough, reduce this to 0.75.
+     */
+    public static double AUTO_SHOOT_TANGENT_UNTIL_T = 0.85;
 
     public static double FAR_TRIANGLE_LEFT_X_IN = 56.0;
     public static double FAR_TRIANGLE_LEFT_Y_IN = 8.5;
@@ -119,9 +176,15 @@ public class CompetitionTeleOp extends OpMode {
     private boolean previousTriangle = false;
     private boolean previousG2Triangle = false;
 
+    private boolean previousCircle = false;
+    private boolean previousCross = false;
+
     public static boolean START_IN_AUTO_AIM = true;
 
     private boolean autoAimMode = true;
+
+    private boolean autoShootMoveActive = false;
+    private PathChain activeAutoShootPath = null;
 
     public static double TELEOP_TURRET_AIM_OFFSET = -0.00;
     public static double TELEOP_TURRET_AIM_OFFSET_STEP = 0.005;
@@ -182,6 +245,8 @@ public class CompetitionTeleOp extends OpMode {
 
         shooterEnabled = false;
         autoAimMode = START_IN_AUTO_AIM;
+        autoShootMoveActive = false;
+        activeAutoShootPath = null;
         farZoneActive = false;
         farZoneDistanceIn = 0.0;
 
@@ -203,6 +268,8 @@ public class CompetitionTeleOp extends OpMode {
         telemetry.addData("Goal", format("%.2f", TELEOP_GOAL_X) + ", " + format("%.2f", TELEOP_GOAL_Y));
         telemetry.addData("Reset", format("%.2f", TELEOP_RESET_X) + ", " + format("%.2f", TELEOP_RESET_Y));
         telemetry.addData("Reset Heading", format("%.1f", TELEOP_RESET_HEADING_DEG));
+        telemetry.addData("Active Shoot Pose", formatPose(getAutoShootPose()));
+        telemetry.addData("Auto Move Bind", "Circle = shoot pose, Cross = cancel");
         telemetry.addData("Bulk Caching", "MANUAL");
         telemetry.addData("Drive Input", "Normal FTC joystick signs");
         telemetry.addData("Hood Regression", "Always active from TeleOp loop");
@@ -225,6 +292,8 @@ public class CompetitionTeleOp extends OpMode {
 
         shooterEnabled = false;
         autoAimMode = START_IN_AUTO_AIM;
+        autoShootMoveActive = false;
+        activeAutoShootPath = null;
         farZoneActive = false;
         farZoneDistanceIn = 0.0;
 
@@ -260,13 +329,20 @@ public class CompetitionTeleOp extends OpMode {
         handleTurretModeControls();
         handleGamepad2TurretOffsetControls();
         handleShooterControls();
+        handleAutoShootMoveControls();
 
         applyTeleOpTurretOffset();
         updateTurretTargetFromTeleOpGoal();
 
-        driveRobot();
+        if (!autoShootMoveActive) {
+            driveRobot();
+        }
 
         follower.update();
+
+        if (autoShootMoveActive && !follower.isBusy()) {
+            finishAutoShootMove();
+        }
 
         Pose currentPose = follower.getPose();
         PoseStorage.setPose(currentPose);
@@ -298,6 +374,8 @@ public class CompetitionTeleOp extends OpMode {
 
         shooterEnabled = false;
         autoAimMode = false;
+        autoShootMoveActive = false;
+        activeAutoShootPath = null;
         farZoneActive = false;
 
         outtake.stopOuttake();
@@ -558,6 +636,104 @@ public class CompetitionTeleOp extends OpMode {
         follower.setTeleOpDrive(forward, strafe, turn);
     }
 
+    private void handleAutoShootMoveControls() {
+        boolean currentCircle = gamepad1.b;
+        boolean currentCross = gamepad1.a;
+
+        if (currentCircle && !previousCircle) {
+            startAutoShootMove();
+        }
+
+        if (currentCross && !previousCross) {
+            cancelAutoShootMove();
+        }
+
+        previousCircle = currentCircle;
+        previousCross = currentCross;
+    }
+
+    private void startAutoShootMove() {
+        Pose currentPose = follower.getPose();
+
+        if (currentPose == null) {
+            return;
+        }
+
+        Pose shootPose = getAutoShootPose();
+
+        activeAutoShootPath = follower.pathBuilder()
+                .addPath(new BezierLine(currentPose, shootPose))
+                .setHeadingInterpolation(mostlyTangentThenFinalHeading(shootPose.getHeading()))
+                .setConstraints(AUTO_SHOOT_MOVE_CONSTRAINTS)
+                .build();
+
+        autoShootMoveActive = true;
+        autoAimMode = true;
+
+        applyTeleOpTurretOffset();
+        updateTurretTargetFromTeleOpGoal();
+
+        follower.setMaxPower(AUTO_SHOOT_MOVE_POWER);
+        follower.followPath(activeAutoShootPath);
+    }
+
+    private void finishAutoShootMove() {
+        autoShootMoveActive = false;
+        activeAutoShootPath = null;
+
+        PoseStorage.setPose(follower.getPose());
+
+        follower.setMaxPower(1.0);
+        follower.startTeleopDrive();
+        follower.setTeleOpDrive(0.0, 0.0, 0.0);
+    }
+
+    private void cancelAutoShootMove() {
+        if (!autoShootMoveActive) {
+            return;
+        }
+
+        autoShootMoveActive = false;
+        activeAutoShootPath = null;
+
+        follower.setMaxPower(1.0);
+        follower.startTeleopDrive();
+        follower.setTeleOpDrive(0.0, 0.0, 0.0);
+    }
+
+    private HeadingInterpolator mostlyTangentThenFinalHeading(double finalHeadingRadians) {
+        double tangentUntil = clamp(AUTO_SHOOT_TANGENT_UNTIL_T, 0.0, 1.0);
+
+        return HeadingInterpolator.piecewise(
+                new HeadingInterpolator.PiecewiseNode(
+                        0.0,
+                        tangentUntil,
+                        HeadingInterpolator.tangent
+                ),
+                new HeadingInterpolator.PiecewiseNode(
+                        tangentUntil,
+                        1.0,
+                        HeadingInterpolator.constant(finalHeadingRadians)
+                )
+        );
+    }
+
+    private Pose getAutoShootPose() {
+        if (PoseStorage.isRed()) {
+            return new Pose(
+                    RED_AUTO_SHOOT_X,
+                    RED_AUTO_SHOOT_Y,
+                    Math.toRadians(RED_AUTO_SHOOT_HEADING_DEG)
+            );
+        }
+
+        return new Pose(
+                BLUE_AUTO_SHOOT_X,
+                BLUE_AUTO_SHOOT_Y,
+                Math.toRadians(BLUE_AUTO_SHOOT_HEADING_DEG)
+        );
+    }
+
     private void handleTurretModeControls() {
         boolean currentLeftBumper = gamepad1.left_bumper;
         boolean currentDpadUp = gamepad1.dpad_up;
@@ -651,6 +827,8 @@ public class CompetitionTeleOp extends OpMode {
     private void resetShooterIntakeHoodAndTurret() {
         shooterEnabled = false;
         autoAimMode = false;
+        autoShootMoveActive = false;
+        activeAutoShootPath = null;
         farZoneActive = false;
 
         outtake.stopOuttake();
@@ -659,6 +837,9 @@ public class CompetitionTeleOp extends OpMode {
         robotHardware.reset_all();
 
         turret.setForward();
+
+        follower.startTeleopDrive();
+        follower.setTeleOpDrive(0.0, 0.0, 0.0);
     }
 
     private void handlePoseReset() {
@@ -667,6 +848,10 @@ public class CompetitionTeleOp extends OpMode {
         if (currentDpadRight && !previousG1DpadRight) {
             Pose resetPose = getTeleOpResetPose();
 
+            autoShootMoveActive = false;
+            activeAutoShootPath = null;
+
+            follower.startTeleopDrive();
             follower.setPose(resetPose);
             PoseStorage.setPose(resetPose);
 
@@ -904,6 +1089,19 @@ public class CompetitionTeleOp extends OpMode {
         return String.format(Locale.US, pattern, value);
     }
 
+    private String formatPose(Pose pose) {
+        if (pose == null) {
+            return "null";
+        }
+
+        return format("%.1f", pose.getX()) +
+                ", " +
+                format("%.1f", pose.getY()) +
+                ", " +
+                format("%.1f", Math.toDegrees(pose.getHeading())) +
+                " deg";
+    }
+
     private void updateTelemetry(double distCM) {
         boolean atSpeed = outtake.isAtSpeed(0.95);
 
@@ -916,6 +1114,10 @@ public class CompetitionTeleOp extends OpMode {
         String farZoneState = farZoneActive ? "FAR ZONE" : "NORMAL";
         String shooterMode = farZoneActive ? "FAR FIXED" : "REGRESSION";
         String hoodMode = farZoneActive ? "FAR HOOD" : "REGRESSION HOOD";
+        String autoMoveState = autoShootMoveActive ? "MOVING" : "IDLE";
+
+        Pose currentPose = follower.getPose();
+        Pose targetShootPose = getAutoShootPose();
 
         telemetry.addLine("===== DRIVER HUD =====");
 
@@ -930,6 +1132,29 @@ public class CompetitionTeleOp extends OpMode {
                 "FEED:" + feedState +
                         " | INTAKE:" + collectState +
                         " | ZONE:" + farZoneState
+        );
+
+        telemetry.addLine(
+                "AUTO MOVE:" + autoMoveState +
+                        " | CIRCLE:SHOOT POSE | CROSS:CANCEL"
+        );
+
+        telemetry.addLine("");
+
+        telemetry.addLine("===== AUTO SHOOT MOVE =====");
+
+        telemetry.addLine(
+                "CURRENT:" + formatPose(currentPose)
+        );
+
+        telemetry.addLine(
+                "TARGET:" + formatPose(targetShootPose)
+        );
+
+        telemetry.addLine(
+                "POWER:" + format("%.2f", AUTO_SHOOT_MOVE_POWER) +
+                        " | BUSY:" + follower.isBusy() +
+                        " | TANGENT UNTIL:" + format("%.2f", AUTO_SHOOT_TANGENT_UNTIL_T)
         );
 
         telemetry.addLine("");
@@ -1042,7 +1267,8 @@ public class CompetitionTeleOp extends OpMode {
         telemetry.addLine("===== DRIVE =====");
 
         telemetry.addLine("Drive Input: Normal FTC joystick signs");
-        telemetry.addLine("Cross/Square/Triangle/Circle names treated as PlayStation layout");
+        telemetry.addLine("Circle = auto drive to alliance shoot pose");
+        telemetry.addLine("Cross = cancel auto drive");
 
         telemetry.update();
     }
