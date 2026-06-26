@@ -7,9 +7,6 @@ import com.pedropathing.geometry.Pose;
 import com.pedropathing.paths.HeadingInterpolator;
 import com.pedropathing.paths.PathChain;
 import com.pedropathing.paths.PathConstraints;
-import com.qualcomm.hardware.limelightvision.LLResult;
-import com.qualcomm.hardware.limelightvision.LLStatus;
-import com.qualcomm.hardware.limelightvision.Limelight3A;
 import com.qualcomm.hardware.lynx.LynxModule;
 import com.qualcomm.robotcore.eventloop.opmode.OpMode;
 import com.qualcomm.robotcore.eventloop.opmode.TeleOp;
@@ -32,7 +29,7 @@ public class CompetitionTeleOp extends OpMode {
     private Outtake outtake;
     private Turret turret;
     private RobotHardware robotHardware;
-    private Limelight3A limelight;
+
 
     private List<LynxModule> allHubs;
 
@@ -125,42 +122,12 @@ public class CompetitionTeleOp extends OpMode {
     public static double FAR_ZONE_TARGET_TPS = 2750.0;
     public static double FAR_ZONE_HOOD_DISTANCE_CM = 200.0;
     public static double FAR_ZONE_FEEDER_POWER = 0.3;
+    public static double ROBOT_RADIUS_IN = 9.0;
+
 
     private boolean farZoneActive = false;
     private double farZoneDistanceIn = 0.0;
 
-    public static boolean USE_LIMELIGHT = true;
-    public static int LIMELIGHT_PIPELINE = 0;
-    public static int LIMELIGHT_POLL_RATE_HZ = 100;
-
-    private boolean limelightInitialised = false;
-    private boolean limelightConnected = false;
-    private boolean limelightRunning = false;
-    private boolean limelightHasTarget = false;
-
-    private double limelightTx = 0.0;
-    private double limelightTy = 0.0;
-    private double limelightTa = 0.0;
-    private double limelightTxNC = 0.0;
-    private double limelightTyNC = 0.0;
-
-    private double limelightPipelineIndex = -1.0;
-    private long limelightMsSinceUpdate = -1;
-
-    private String limelightStatusName = "Unknown";
-    private double limelightTempC = 0.0;
-    private double limelightCpu = 0.0;
-    private int limelightFps = 0;
-    private int limelightStatusPipelineIndex = -1;
-    private String limelightPipelineType = "Unknown";
-
-    private double limelightCaptureLatency = 0.0;
-    private double limelightTargetingLatency = 0.0;
-    private double limelightParseLatency = 0.0;
-    private double limelightTotalLatency = 0.0;
-
-    private String limelightLastErrorClass = "None";
-    private String limelightLastErrorMessage = "None";
 
     private String allianceLabel = "UNKNOWN";
 
@@ -185,6 +152,13 @@ public class CompetitionTeleOp extends OpMode {
 
     private boolean autoShootMoveActive = false;
     private PathChain activeAutoShootPath = null;
+
+    private boolean autoFireSequenceActive = false;
+    private double autoFireStartTime = -1.0;
+
+    public static double AUTO_FIRE_DURATION_SEC = 0.75;
+    public static double AUTO_FIRE_READY_THRESHOLD = 0.95;
+
 
     public static double TELEOP_TURRET_AIM_OFFSET = -0.00;
     public static double TELEOP_TURRET_AIM_OFFSET_STEP = 0.005;
@@ -241,7 +215,6 @@ public class CompetitionTeleOp extends OpMode {
         intake.init(hardwareMap);
         turret.init(hardwareMap);
 
-        initialiseLimelight();
 
         shooterEnabled = false;
         autoAimMode = START_IN_AUTO_AIM;
@@ -274,13 +247,7 @@ public class CompetitionTeleOp extends OpMode {
         telemetry.addData("Drive Input", "Normal FTC joystick signs");
         telemetry.addData("Hood Regression", "Always active from TeleOp loop");
         telemetry.addData("TeleOp Turret Offset", "%.3f", TELEOP_TURRET_AIM_OFFSET);
-        telemetry.addData("Limelight Enabled", USE_LIMELIGHT);
-        telemetry.addData("Limelight Init", limelightInitialised);
-        telemetry.addData("Limelight Connected", limelightConnected);
-        telemetry.addData("Limelight Running", limelightRunning);
-        telemetry.addData("Limelight Pipeline Requested", LIMELIGHT_PIPELINE);
-        telemetry.addData("LL Error Class", limelightLastErrorClass);
-        telemetry.addData("LL Error Message", limelightLastErrorMessage);
+
         telemetry.update();
     }
 
@@ -305,7 +272,6 @@ public class CompetitionTeleOp extends OpMode {
         intake.intakeStop();
         outtake.stopOuttake();
 
-        startLimelight();
 
         Pose currentPose = follower.getPose();
         resetVelocityEstimate(currentPose);
@@ -322,8 +288,6 @@ public class CompetitionTeleOp extends OpMode {
     @Override
     public void loop() {
         clearBulkCache();
-
-        updateLimelight();
 
         handlePoseReset();
         handleTurretModeControls();
@@ -361,6 +325,8 @@ public class CompetitionTeleOp extends OpMode {
 
         outtake.updatePIDF();
 
+        handleAutoFireSequence();
+
         handleIntakeAndFeedControls();
 
         updateTelemetry(distCM);
@@ -386,7 +352,6 @@ public class CompetitionTeleOp extends OpMode {
 
         turret.setForward();
 
-        stopLimelight();
     }
 
     private void configureBulkCaching() {
@@ -407,179 +372,6 @@ public class CompetitionTeleOp extends OpMode {
         }
     }
 
-    private void initialiseLimelight() {
-        resetLimelightData();
-
-        if (!USE_LIMELIGHT) {
-            limelightLastErrorClass = "Disabled";
-            limelightLastErrorMessage = "USE_LIMELIGHT is false";
-            return;
-        }
-
-        try {
-            limelight = hardwareMap.get(Limelight3A.class, "limelight");
-
-            limelight.setPollRateHz(LIMELIGHT_POLL_RATE_HZ);
-            limelight.pipelineSwitch(LIMELIGHT_PIPELINE);
-            limelight.start();
-
-            limelightInitialised = true;
-            limelightConnected = limelight.isConnected();
-            limelightRunning = limelight.isRunning();
-
-            limelightLastErrorClass = "None";
-            limelightLastErrorMessage = "None";
-        } catch (Exception e) {
-            limelight = null;
-
-            limelightInitialised = false;
-            limelightConnected = false;
-            limelightRunning = false;
-            limelightHasTarget = false;
-
-            limelightLastErrorClass = e.getClass().getSimpleName();
-            limelightLastErrorMessage = e.getMessage();
-        }
-    }
-
-    private void startLimelight() {
-        if (!USE_LIMELIGHT || limelight == null) {
-            return;
-        }
-
-        try {
-            limelight.setPollRateHz(LIMELIGHT_POLL_RATE_HZ);
-            limelight.pipelineSwitch(LIMELIGHT_PIPELINE);
-            limelight.start();
-
-            limelightConnected = limelight.isConnected();
-            limelightRunning = limelight.isRunning();
-
-            limelightLastErrorClass = "None";
-            limelightLastErrorMessage = "None";
-        } catch (Exception e) {
-            limelightConnected = false;
-            limelightRunning = false;
-            limelightHasTarget = false;
-
-            limelightLastErrorClass = e.getClass().getSimpleName();
-            limelightLastErrorMessage = e.getMessage();
-        }
-    }
-
-    private void updateLimelight() {
-        if (!USE_LIMELIGHT || limelight == null) {
-            limelightConnected = false;
-            limelightRunning = false;
-            limelightHasTarget = false;
-            resetLimelightVisionValues();
-            return;
-        }
-
-        try {
-            limelightConnected = limelight.isConnected();
-            limelightRunning = limelight.isRunning();
-            limelightMsSinceUpdate = limelight.getTimeSinceLastUpdate();
-
-            LLStatus status = limelight.getStatus();
-
-            if (status != null) {
-                limelightStatusName = status.getName();
-                limelightTempC = status.getTemp();
-                limelightCpu = status.getCpu();
-                limelightFps = (int) status.getFps();
-                limelightStatusPipelineIndex = status.getPipelineIndex();
-                limelightPipelineType = status.getPipelineType();
-            }
-
-            LLResult result = limelight.getLatestResult();
-
-            if (result != null && result.isValid()) {
-                limelightHasTarget = true;
-
-                limelightTx = result.getTx();
-                limelightTy = result.getTy();
-                limelightTxNC = result.getTxNC();
-                limelightTyNC = result.getTyNC();
-                limelightTa = result.getTa();
-                limelightPipelineIndex = result.getPipelineIndex();
-
-                limelightCaptureLatency = result.getCaptureLatency();
-                limelightTargetingLatency = result.getTargetingLatency();
-                limelightParseLatency = result.getParseLatency();
-                limelightTotalLatency = limelightCaptureLatency + limelightTargetingLatency;
-            } else {
-                limelightHasTarget = false;
-                resetLimelightTargetValuesOnly();
-            }
-
-            limelightLastErrorClass = "None";
-            limelightLastErrorMessage = "None";
-        } catch (Exception e) {
-            limelightConnected = false;
-            limelightRunning = false;
-            limelightHasTarget = false;
-
-            resetLimelightVisionValues();
-
-            limelightLastErrorClass = e.getClass().getSimpleName();
-            limelightLastErrorMessage = e.getMessage();
-        }
-    }
-
-    private void stopLimelight() {
-        if (limelight == null) {
-            return;
-        }
-
-        try {
-            limelight.stop();
-        } catch (Exception e) {
-            limelightLastErrorClass = e.getClass().getSimpleName();
-            limelightLastErrorMessage = e.getMessage();
-        }
-
-        limelightRunning = false;
-        limelightHasTarget = false;
-    }
-
-    private void resetLimelightData() {
-        limelightInitialised = false;
-        limelightConnected = false;
-        limelightRunning = false;
-        limelightHasTarget = false;
-
-        limelightStatusName = "Unknown";
-        limelightTempC = 0.0;
-        limelightCpu = 0.0;
-        limelightFps = 0;
-        limelightStatusPipelineIndex = -1;
-        limelightPipelineType = "Unknown";
-
-        resetLimelightVisionValues();
-
-        limelightLastErrorClass = "None";
-        limelightLastErrorMessage = "None";
-    }
-
-    private void resetLimelightVisionValues() {
-        limelightMsSinceUpdate = -1;
-        limelightPipelineIndex = -1.0;
-        resetLimelightTargetValuesOnly();
-    }
-
-    private void resetLimelightTargetValuesOnly() {
-        limelightTx = 0.0;
-        limelightTy = 0.0;
-        limelightTxNC = 0.0;
-        limelightTyNC = 0.0;
-        limelightTa = 0.0;
-
-        limelightCaptureLatency = 0.0;
-        limelightTargetingLatency = 0.0;
-        limelightParseLatency = 0.0;
-        limelightTotalLatency = 0.0;
-    }
 
     private void applyAllianceFromPoseStorage() {
         if (PoseStorage.isRed()) {
@@ -670,12 +462,18 @@ public class CompetitionTeleOp extends OpMode {
         autoShootMoveActive = true;
         autoAimMode = true;
 
+        autoFireSequenceActive = false;
+        autoFireStartTime = -1.0;
+
+
         applyTeleOpTurretOffset();
         updateTurretTargetFromTeleOpGoal();
 
         follower.setMaxPower(AUTO_SHOOT_MOVE_POWER);
         follower.followPath(activeAutoShootPath);
     }
+
+
 
     private void finishAutoShootMove() {
         autoShootMoveActive = false;
@@ -686,7 +484,15 @@ public class CompetitionTeleOp extends OpMode {
         follower.setMaxPower(1.0);
         follower.startTeleopDrive();
         follower.setTeleOpDrive(0.0, 0.0, 0.0);
+
+        shooterEnabled = true;
+        autoAimMode = true;
+
+        autoFireSequenceActive = true;
+        autoFireStartTime = -1.0;
     }
+
+
 
     private void cancelAutoShootMove() {
         if (!autoShootMoveActive) {
@@ -696,11 +502,59 @@ public class CompetitionTeleOp extends OpMode {
         autoShootMoveActive = false;
         activeAutoShootPath = null;
 
+        autoFireSequenceActive = false;
+        autoFireStartTime = -1.0;
+
+
         follower.setMaxPower(1.0);
         follower.startTeleopDrive();
         follower.setTeleOpDrive(0.0, 0.0, 0.0);
     }
+    private void handleAutoFireSequence() {
 
+        if (!autoFireSequenceActive) {
+            return;
+        }
+
+        boolean shooterReady =
+                outtake.isAtSpeed(AUTO_FIRE_READY_THRESHOLD);
+
+        if (autoFireStartTime < 0.0) {
+
+            if (!shooterReady) {
+                return;
+            }
+
+            autoFireStartTime = getRuntime();
+        }
+
+        double elapsed =
+                getRuntime() - autoFireStartTime;
+
+        if (elapsed < AUTO_FIRE_DURATION_SEC) {
+
+            robotHardware.release();
+
+            if (farZoneActive) {
+                intake.intake(
+                        FAR_ZONE_FEEDER_POWER,
+                        FAR_ZONE_FEEDER_POWER
+                );
+            } else {
+                intake.intake(
+                        SHOOT_INTAKE_LEFT_POWER,
+                        SHOOT_INTAKE_RIGHT_POWER
+                );
+            }
+
+            return;
+        }
+
+        robotHardware.block();
+        intake.intakeStop();
+
+        autoFireSequenceActive = false;
+    }
     private HeadingInterpolator mostlyTangentThenFinalHeading(double finalHeadingRadians) {
         double tangentUntil = clamp(AUTO_SHOOT_TANGENT_UNTIL_T, 0.0, 1.0);
 
@@ -834,6 +688,9 @@ public class CompetitionTeleOp extends OpMode {
         outtake.stopOuttake();
         intake.intakeStop();
 
+        autoFireSequenceActive = false;
+        autoFireStartTime = -1.0;
+
         robotHardware.reset_all();
 
         turret.setForward();
@@ -889,7 +746,12 @@ public class CompetitionTeleOp extends OpMode {
     }
 
     private void handleIntakeAndFeedControls() {
-        if (isFeedRequested() && shooterEnabled) {
+
+            if (autoFireSequenceActive) {
+                return;
+            }
+
+            if (isFeedRequested() && shooterEnabled) {
             robotHardware.release();
 
             if (farZoneActive) {
@@ -931,9 +793,17 @@ public class CompetitionTeleOp extends OpMode {
                 robotPose.getY()
         );
 
-        if (!farZoneActive && farZoneDistanceIn <= FAR_ZONE_ENTER_DISTANCE_IN) {
+        double effectiveDistance =
+                farZoneDistanceIn - ROBOT_RADIUS_IN;
+
+        if (!farZoneActive &&
+                effectiveDistance <= FAR_ZONE_ENTER_DISTANCE_IN) {
+
             farZoneActive = true;
-        } else if (farZoneActive && farZoneDistanceIn >= FAR_ZONE_EXIT_DISTANCE_IN) {
+
+        } else if (farZoneActive &&
+                effectiveDistance >= FAR_ZONE_EXIT_DISTANCE_IN) {
+
             farZoneActive = false;
         }
     }
@@ -1110,7 +980,6 @@ public class CompetitionTeleOp extends OpMode {
         String turretState = autoAimMode ? "AUTO" : "FORWARD";
         String feedState = isFeedRequested() ? "FEED" : "IDLE";
         String collectState = isCollectIntakeActive() ? "COLLECT" : "IDLE";
-        String limelightState = limelightHasTarget ? "TARGET" : "NO TARGET";
         String farZoneState = farZoneActive ? "FAR ZONE" : "NORMAL";
         String shooterMode = farZoneActive ? "FAR FIXED" : "REGRESSION";
         String hoodMode = farZoneActive ? "FAR HOOD" : "REGRESSION HOOD";
@@ -1142,6 +1011,13 @@ public class CompetitionTeleOp extends OpMode {
         telemetry.addLine("");
 
         telemetry.addLine("===== AUTO SHOOT MOVE =====");
+
+
+        telemetry.addLine(
+                "AUTO FIRE:" + autoFireSequenceActive +
+                        " | SHOOTER READY:" +
+                        outtake.isAtSpeed(AUTO_FIRE_READY_THRESHOLD)
+        );
 
         telemetry.addLine(
                 "CURRENT:" + formatPose(currentPose)
@@ -1201,54 +1077,11 @@ public class CompetitionTeleOp extends OpMode {
 
         telemetry.addLine("");
 
-        telemetry.addLine("===== LIMELIGHT =====");
-
-        telemetry.addLine(
-                "STATE:" + limelightState +
-                        " | INIT:" + limelightInitialised +
-                        " | CONN:" + limelightConnected +
-                        " | RUN:" + limelightRunning
+        telemetry.addLine("===== FAR ZONE =====");
+        telemetry.addData(
+                "Far Zone Active",
+                farZoneActive
         );
-
-        telemetry.addLine(
-                "NAME:" + limelightStatusName +
-                        " | FPS:" + limelightFps +
-                        " | CPU:" + format("%.1f", limelightCpu) + "%"
-        );
-
-        telemetry.addLine(
-                "TEMP:" + format("%.1f", limelightTempC) +
-                        "C | PIPE:" + limelightStatusPipelineIndex +
-                        " | TYPE:" + limelightPipelineType
-        );
-
-        telemetry.addLine(
-                "TX:" + format("%.2f", limelightTx) +
-                        " | TXNC:" + format("%.2f", limelightTxNC) +
-                        " | TY:" + format("%.2f", limelightTy) +
-                        " | TYNC:" + format("%.2f", limelightTyNC)
-        );
-
-        telemetry.addLine(
-                "TA:" + format("%.2f", limelightTa) +
-                        " | RESULT PIPE:" + format("%.0f", limelightPipelineIndex) +
-                        " | AGE:" + limelightMsSinceUpdate + "ms"
-        );
-
-        telemetry.addLine(
-                "LAT:" + format("%.1f", limelightTotalLatency) +
-                        "ms | CAP:" + format("%.1f", limelightCaptureLatency) +
-                        " | TAR:" + format("%.1f", limelightTargetingLatency) +
-                        " | PARSE:" + format("%.1f", limelightParseLatency)
-        );
-
-        telemetry.addLine(
-                "ERROR:" + limelightLastErrorClass +
-                        " | " + limelightLastErrorMessage
-        );
-
-        telemetry.addLine("");
-
         telemetry.addLine("===== INTAKE SENSOR / LED =====");
 
         telemetry.addLine(
@@ -1257,16 +1090,10 @@ public class CompetitionTeleOp extends OpMode {
                         " | LED:" + format("%.3f", Intake.lastLedPosition)
         );
 
-        telemetry.addLine(
-                "SENSOR HIGH TRIG:" + Intake.sensorTriggeredWhenHigh +
-                        " | LED TEST:" + Intake.ledTestMode
-        );
-
         telemetry.addLine("");
 
         telemetry.addLine("===== DRIVE =====");
 
-        telemetry.addLine("Drive Input: Normal FTC joystick signs");
         telemetry.addLine("Circle = auto drive to alliance shoot pose");
         telemetry.addLine("Cross = cancel auto drive");
 
