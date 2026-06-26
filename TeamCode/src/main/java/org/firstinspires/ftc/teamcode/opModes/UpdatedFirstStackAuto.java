@@ -47,11 +47,16 @@ public class UpdatedFirstStackAuto extends OpMode {
     public static double GOAL_X = 6.0;
     public static double GOAL_Y = 138.0;
 
-    public static double SHOOT_SETTLE_SECONDS = 0.4;
-    public static double SHOOT_FEED_SECONDS = 0.45;
-    public static double GATE_COLLECT_SECONDS = 0.8;
 
-    public static double RETURN_INTAKE_SECONDS = 0.5;
+    public static double SHOOT_SETTLE_SECONDS = 0.20;
+    public static double SHOOT_FEED_SECONDS = 0.30;
+    public static double GATE_COLLECT_SECONDS = 0.60;
+
+    public static double RETURN_INTAKE_SECONDS = 0.25;
+
+    public static double STACK_EXIT_PATH_POWER = 0.90;
+
+    public static double SHOOT_READY_TIMEOUT = 0.75;
 
     public static double SHOOT_INTAKE_LEFT_POWER = 0.9;
     public static double SHOOT_INTAKE_RIGHT_POWER = 0.9;
@@ -61,13 +66,11 @@ public class UpdatedFirstStackAuto extends OpMode {
 
     public static double SHOOT_PATH_POWER = 1.0;
     public static double STACK_PATH_POWER = 0.80;
-    public static double STACK_EXIT_PATH_POWER = 0.85;
     public static double GATE_PATH_POWER = 0.35;
     public static double END_PATH_POWER = 1.0;
 
     public static double GATE_FOLLOW_TIMEOUT_SECONDS = 1.2;
 
-    public static double SHOOT_READY_TIMEOUT = 0.35;
     public static double TPS_READY_THRESHOLD = 0.95;
 
     public static boolean USE_POSE_DELTA_VELOCITY = true;
@@ -336,43 +339,6 @@ public class UpdatedFirstStackAuto extends OpMode {
 
         Pose currentPose = follower.getPose();
 
-        telemetry.addLine("Gate Blue Auto");
-
-        telemetry.addLine("State");
-        telemetry.addData("Alliance Stored", PoseStorage.lastAlliance);
-        telemetry.addData("Outtake Enabled", outtakeEnabled);
-        telemetry.addData("Shoot Timeout Fired", shooterReadyTimeoutFired);
-        telemetry.addData("At Speed", outtake.isAtSpeed(TPS_READY_THRESHOLD));
-        telemetry.addData("Ball Ready", isBallReady());
-        telemetry.addData("Distance CM", "%.1f", currentDistanceCM);
-
-        telemetry.addLine("Pose");
-        telemetry.addData("X", "%.2f", currentPose.getX());
-        telemetry.addData("Y", "%.2f", currentPose.getY());
-        telemetry.addData("Heading Deg", "%.1f", Math.toDegrees(currentPose.getHeading()));
-
-        telemetry.addLine("Shooter");
-        telemetry.addData("Target TPS", "%.0f", Outtake.target);
-        telemetry.addData("Current TPS", "%.0f", Outtake.currentTPS);
-        telemetry.addData("Effective TPS", "%.0f", Outtake.effectiveTPS);
-        telemetry.addData("Ready Threshold", "%.2f", TPS_READY_THRESHOLD);
-        telemetry.addData("Ready Timeout", "%.2f", SHOOT_READY_TIMEOUT);
-        telemetry.addData("Feed Time", "%.2f", SHOOT_FEED_SECONDS);
-
-        telemetry.addLine("Velocity");
-        telemetry.addData("Raw X", "%.2f", rawVelocityX);
-        telemetry.addData("Raw Y", "%.2f", rawVelocityY);
-        telemetry.addData("Estimated X", "%.2f", estimatedVelocityX);
-        telemetry.addData("Estimated Y", "%.2f", estimatedVelocityY);
-        telemetry.addData("dt", "%.3f", velocityDt);
-
-        telemetry.addLine("Turret");
-        telemetry.addData("Velocity Comp", Turret.velocityCompensationActive);
-        telemetry.addData("Aim Offset", "%.4f", Turret.AIM_OFFSET);
-        telemetry.addData("Aim Gain", "%.3f", Turret.AIM_GAIN);
-        telemetry.addData("Velocity Lead Gain", "%.4f", Turret.VELOCITY_LEAD_GAIN);
-
-        telemetry.update();
     }
 
     @Override
@@ -428,7 +394,13 @@ public class UpdatedFirstStackAuto extends OpMode {
                 .build();
 
         pathToStack1 = follower.pathBuilder()
-                .addPath(new BezierLine(shootPose, stack1Pose))
+                .addPath(
+                        new BezierCurve(
+                                shootPose,
+                                new Pose(38, 88),
+                                stack1Pose
+                        )
+                )
                 .setHeadingInterpolation(halfTangentHalfConstant(stack1Pose.getHeading()))
                 .setConstraints(STACK_CONSTRAINTS)
                 .build();
@@ -497,7 +469,14 @@ public class UpdatedFirstStackAuto extends OpMode {
                 .build();
 
         pathToGate = follower.pathBuilder()
-                .addPath(new BezierLine(toOverflowPose, overflowPose))
+                .addPath(
+                        new BezierCurve(
+                                toOverflowPose,
+                                new Pose(28, 63),
+                                overflowPose
+                        )
+                )
+
                 .setLinearHeadingInterpolation(
                         toOverflowPose.getHeading(),
                         overflowPose.getHeading()
@@ -506,7 +485,13 @@ public class UpdatedFirstStackAuto extends OpMode {
                 .build();
 
         pathToGate2 = follower.pathBuilder()
-                .addPath(new BezierLine(toOverflowPose, overflowPose))
+                .addPath(
+                        new BezierCurve(
+                                toOverflowPose,
+                                new Pose(28, 63),
+                                overflowPose
+                        )
+                )
                 .setLinearHeadingInterpolation(
                         toOverflowPose.getHeading(),
                         overflowPose.getHeading()
